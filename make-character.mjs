@@ -28,7 +28,7 @@ async function connect(url){
  await new Promise((ok,no)=>{ws.onopen=ok;ws.onerror=()=>no(Error('ブラウザーにつながりませんでした'))})
  ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const w=wait.get(m.id);wait.delete(m.id);m.error?w.no(Error(m.error.message)):w.ok(m.result)}else on.forEach(f=>f(m))}
  ws.onclose=()=>wait.forEach(w=>w.no(Error('ブラウザーが閉じました')))
- return {on:f=>on.push(f),send:(method,params={},sessionId)=>new Promise((ok,no)=>{wait.set(++id,{ok,no});ws.send(JSON.stringify({id,method,params,sessionId}))})}
+ return {close:()=>ws.close(),on:f=>on.push(f),send:(method,params={},sessionId)=>new Promise((ok,no)=>{if(ws.readyState!==1)return no(Error('ブラウザーが閉じました'));wait.set(++id,{ok,no});ws.send(JSON.stringify({id,method,params,sessionId}))})}
 }
 function unzip(file,dir){
  const b=fs.readFileSync(file);let e=b.length-22;while(e>=0&&b.readUInt32LE(e)!==0x06054b50)e--
@@ -53,7 +53,7 @@ function differ(want,got,at=''){
 async function make(recipe,out){
  const settings=toSettings(recipe),kid=settings.format==='SLC-Child-31',tmp=fs.mkdtempSync(path.join(os.tmpdir(),'kyarameika-'))
  const file=path.join(tmp,'settings.json');fs.writeFileSync(file,JSON.stringify(settings))
- const proc=spawn(browser(),['--headless=new','--remote-debugging-port=0','--user-data-dir='+path.join(tmp,'profile'),'--no-first-run','--no-default-browser-check','--enable-unsafe-swiftshader','--window-size=1280,720','about:blank'],{stdio:'ignore'})
+ const proc=spawn(browser(),['--headless=new','--remote-debugging-port=0','--user-data-dir='+path.join(tmp,'profile'),'--no-first-run','--no-default-browser-check','--disable-breakpad','--disable-crash-reporter','--enable-unsafe-swiftshader','--window-size=1280,720','about:blank'],{stdio:'ignore'})
  let closed=false;proc.on('exit',()=>closed=true);proc.on('error',()=>closed=true)
  try{
   const portFile=path.join(tmp,'profile','DevToolsActivePort');let port
@@ -63,8 +63,9 @@ async function make(recipe,out){
   c.on(m=>{if(m.method==='Browser.downloadProgress'){if(m.params.state==='completed')saved.ok(m.params.guid);if(m.params.state==='canceled')saved.no(Error('書き出しが途中で止まりました'))}})
   await c.send('Browser.setDownloadBehavior',{behavior:'allowAndName',downloadPath:tmp,eventsEnabled:true})
   const {targetId}=await c.send('Target.createTarget',{url:'about:blank'}),{sessionId:s}=await c.send('Target.attachToTarget',{targetId,flatten:true})
+  let over=false // 書き出しが済んだら、失敗の見張りをやめる
   const js=async expression=>{const r=await c.send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},s);if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description||'画面の中でエラー');return r.result.value}
-  const until=async(test,sec,what)=>{for(const end=Date.now()+sec*1000;Date.now()<end;await sleep(150))if(await js(test).catch(()=>false))return;throw Error(what+'（'+sec+'秒待ちました）。通信を確かめて、もう一度動かしてください')}
+  const until=async(test,sec,what)=>{for(const end=Date.now()+sec*1000;Date.now()<end&&!over;await sleep(150))if(await js(test).catch(()=>false))return;throw Error(what+'（'+sec+'秒待ちました）。通信を確かめて、もう一度動かしてください')}
   const ready=kid?"document.getElementById('view')?.dataset.ready==='1'":"document.getElementById('wait')?.hidden&&!document.getElementById('tools').inert&&!document.getElementById('editor').inert"
   await c.send('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false},s)
   await c.send('Page.enable',{},s);await c.send('Page.navigate',{url:APP+(kid?'child':'')},s)
@@ -77,11 +78,11 @@ async function make(recipe,out){
   const name=String(recipe.name||'キャラクター').slice(0,24)
   await js(`document.getElementById('export').click();document.getElementById('title28').value=${JSON.stringify(name)};document.getElementById('zip28').click()`)
   const guid=await Promise.race([done,until("document.getElementById('work28').textContent.startsWith('書き出せません')",120,'書き出しが終わりませんでした').then(async()=>{throw Error(await js("document.getElementById('work28').textContent"))})])
-  fs.mkdirSync(out,{recursive:true})
+  over=true;fs.mkdirSync(out,{recursive:true})
   const kit=unzip(path.join(tmp,guid),out),got=JSON.parse(kit.get('character-kit/settings.json')),bad=differ(settings,got)
   if(bad.length)throw Error('注文と違うキャラになりました：'+bad.join('、'))
   fs.writeFileSync(path.join(out,'preview.png'),Buffer.from(shot.data,'base64'));fs.writeFileSync(path.join(out,'recipe.json'),JSON.stringify(recipe,null,1)+'\n')
-  c.send('Browser.close').catch(()=>{})
+  await Promise.race([c.send('Browser.close').catch(()=>{}),sleep(2000)]);c.close()
   return JSON.parse(kit.get('character-kit/character.json'))
  }finally{
   for(let i=0;!closed&&i<30;i++)await sleep(100)
@@ -96,8 +97,10 @@ if(typeof WebSocket==='undefined')stop('Node.js 22 以上が必要です（い�
 try{
  let recipe;try{recipe=JSON.parse(fs.readFileSync(src,'utf8').replace(/^\uFEFF/,''))}catch(e){stop('レシピを読めません：'+e.message)}
  const info=await make(recipe,path.resolve(dir))
- console.log(`できました：${path.join(dir,'character-kit')}
+ const text=`できました：${path.join(dir,'character-kit')}
 身長 ${info.heightMeters} m（髪もふくむ）、動き ${info.clips.length} 種
 見た目：${path.join(dir,'preview.png')}
-つづきは ${path.join(dir,'character-kit','README_FOR_AI.md')} を読んで作ってください。`)
+つづきは ${path.join(dir,'character-kit','README_FOR_AI.md')} を読んで作ってください。
+`
+ process.stdout.write(text,()=>process.exit(0)) // 残り物があっても、ここで必ず終わる
 }catch(e){stop(e instanceof RecipeError?'レシピの直し：'+e.message:'作れませんでした：'+e.message)}

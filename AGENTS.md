@@ -15,7 +15,7 @@
    - 大人：`name who hair hairColor eyes eyeColor brows browColor mouth skin faceShape aging outfit top bottom height mood`（女性だけ `bust`）
    - 子供：`name who age hair hairColor eyes eyeColor brows mouth skin outfit top bottom shoes mood`
    - `outfit` は上下のセット。片方だけ変えるときは `top` か `bottom` を足す。
-3. 作る（10〜30秒）。
+3. 作る（ふつうは10〜30秒。PCが混んでいると1分ほど）。
 
    ```
    node make-character.mjs レシピ.json 出力フォルダー
